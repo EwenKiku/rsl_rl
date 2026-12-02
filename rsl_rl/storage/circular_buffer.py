@@ -200,5 +200,45 @@ class CircularBuffer:
                 mini_indices_1 = indices_1[indices[start:end]]
                 
                 yield self._buffer[mini_indices_0, mini_indices_1]
-    
-    
+
+    def aligned_mini_batches(
+        self,
+        others: Sequence["CircularBuffer"],
+        fetch_length: int,
+        num_mini_batches: int,
+        num_epochs: int = 8,
+    ):
+        """Yield the same timesteps from this buffer and ``others``.
+
+        Independent generators draw independent permutations, so a mask has to
+        share the index draw with the observations it describes.
+        """
+        buffers = (self, *others)
+        for buf in buffers:
+            if torch.any(buf._num_pushes == 0) or buf._buffer is None:
+                raise RuntimeError("Attempting to retrieve data on an empty circular buffer. Please append data first.")
+            if buf.batch_size != self.batch_size or buf.max_length != self.max_length:
+                raise ValueError("Aligned buffers must share batch size and length.")
+
+        min_current_length = min(int(torch.min(buf.current_length).item()) for buf in buffers)
+        if fetch_length > min_current_length:
+            raise ValueError(f"Fetch length {fetch_length} exceeds minimum current length {min_current_length}.")
+
+        epoch_batch_size = self.batch_size * fetch_length
+        mini_batch_size = epoch_batch_size // num_mini_batches
+        if epoch_batch_size % num_mini_batches != 0:
+            raise ValueError(f"Epoch batch size {epoch_batch_size} is not divisible by number of mini-batches {num_mini_batches}.")
+
+        total_combinations = min_current_length * self.batch_size
+        linear_indices = torch.randperm(total_combinations, device=self.device)[:epoch_batch_size]
+        indices_0 = linear_indices // self.batch_size
+        indices_1 = linear_indices % self.batch_size
+
+        for _epoch in range(num_epochs):
+            indices = torch.randperm(epoch_batch_size, device=self.device)
+            for i in range(num_mini_batches):
+                start = i * mini_batch_size
+                end = (i + 1) * mini_batch_size
+                time_ids = indices_0[indices[start:end]]
+                env_ids = indices_1[indices[start:end]]
+                yield tuple(buf._buffer[time_ids, env_ids] for buf in buffers)

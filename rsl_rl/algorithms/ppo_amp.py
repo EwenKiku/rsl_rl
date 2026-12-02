@@ -99,8 +99,10 @@ class PPOAMP(PPO):
         self.disc_max_grad_norm = amp_cfg.get("disc_max_grad_norm", 1.0)
         self.disc_obs_buffer = CircularBuffer(amp_cfg["disc_obs_buffer_size"], storage.num_envs, self.device)
         self.disc_demo_obs_buffer = CircularBuffer(amp_cfg["disc_obs_buffer_size"], storage.num_envs, self.device)
+        self.disc_skip_buffer = CircularBuffer(amp_cfg["disc_obs_buffer_size"], storage.num_envs, self.device)
+        self._stand_sum = torch.zeros((), device=self.device)
+        self._stand_n = 0
         self._last_obs = None
-        self._reward_statistics = []
         schedule_cfg = amp_cfg.get("entropy_coef_schedule")
         self.entropy_coef_schedule = None
         if schedule_cfg:
@@ -137,14 +139,23 @@ class PPOAMP(PPO):
         self.style_rewards, self.disc_score = self.amp_discriminator.predict_style_reward(
             disc_obs, dt=self.amp_cfg["step_dt"]
         )
+        # Standing is a task-pose target. It is not a style sample or a style reward.
+        n = disc_obs.shape[0]
+        style_skip = self._standing_flag(extras.get("amp_skip_style"), n)
+        disc_skip = self._standing_flag(extras.get("amp_skip_disc"), n)
+        done = dones.to(device=self.device).bool().reshape(-1)
+        if "final_obs" in extras:
+            # Terminal demos were captured before the command advanced.
+            disc_skip = torch.where(done, style_skip, disc_skip)
+        self.style_rewards = self.style_rewards.masked_fill(style_skip, 0.0)
         self.rewards_lerp = self.amp_discriminator.lerp_reward(rewards, self.style_rewards)
         self.disc_obs_buffer.append(disc_obs)
         self.disc_demo_obs_buffer.append(disc_demo_obs)
+        self.disc_skip_buffer.append(disc_skip)
+        self._stand_sum += disc_skip.sum()
+        self._stand_n += int(disc_skip.numel())
         self._last_obs = obs.detach()
-        self._reward_statistics.append(
-            torch.stack((rewards.mean(), self.style_rewards.mean(), self.rewards_lerp.mean())).detach()
-        )
-        # The standard runner logs task reward; AMP metrics describe the reward used by PPO.
+        # Episode extras keep the per-step AMP rewards. They are not also returned as losses.
         log_key = "episode" if "episode" in extras else "log"
         extras[log_key] = dict(extras.get(log_key, {}))
         extras[log_key].update(
@@ -170,28 +181,32 @@ class PPOAMP(PPO):
             if self.grad_penalty_schedule is not None:
                 self.grad_penalty_schedule.update(signal)
                 self.grad_penalty_scale = self.grad_penalty_schedule.value
-        metrics["amp/entropy_coef"] = float(self.entropy_coef)
-        metrics["amp/grad_penalty_scale"] = float(self.grad_penalty_scale)
-        if self._reward_statistics:
-            means = torch.stack(self._reward_statistics).mean(0).tolist()
-            metrics.update(dict(zip(("amp/task_reward", "amp/style_reward", "amp/mixed_reward"), means)))
-            self._reward_statistics.clear()
         if self._last_obs is not None and isinstance(self._raw_actor.mlp, MoeLayer):
             with torch.no_grad():
                 stats = self._raw_actor.mlp.gate_stats(self._raw_actor.get_latent(self._last_obs))
             metrics.update({f"moe/actor/{key}": value for key, value in stats.items()})
         return metrics
 
+    def _standing_flag(self, value, n: int) -> torch.Tensor:
+        if isinstance(value, torch.Tensor):
+            return value.to(device=self.device, dtype=torch.bool).reshape(-1)
+        return torch.zeros(n, dtype=torch.bool, device=self.device)
+
     def _update_discriminator(self) -> dict[str, float]:
-        generators = [
-            buffer.mini_batch_generator(
-                self.storage.num_transitions_per_env, self.num_mini_batches, self.num_learning_epochs
-            )
-            for buffer in (self.disc_obs_buffer, self.disc_demo_obs_buffer)
-        ]
+        batches = self.disc_obs_buffer.aligned_mini_batches(
+            (self.disc_demo_obs_buffer, self.disc_skip_buffer),
+            self.storage.num_transitions_per_env,
+            self.num_mini_batches,
+            self.num_learning_epochs,
+        )
         totals = torch.zeros(4, device=self.device)
         updates = 0
-        for policy_obs, demo_obs in zip(*generators):
+        for policy_obs, demo_obs, skip in batches:
+            keep = ~skip.reshape(-1).bool()
+            if int(keep.sum()) == 0:
+                continue
+            policy_obs = policy_obs[keep]
+            demo_obs = demo_obs[keep]
             with torch.no_grad():
                 policy_obs_norm = self.amp_discriminator.normalize_disc_obs(policy_obs)
                 demo_obs_norm = self.amp_discriminator.normalize_disc_obs(demo_obs)
@@ -219,11 +234,17 @@ class PPOAMP(PPO):
                 self._reduce_discriminator_gradients()
             nn.utils.clip_grad_norm_(self.amp_discriminator.parameters(), self.disc_max_grad_norm)
             self.disc_optimizer.step()
-            self.amp_discriminator.update_normalization(policy_obs)
+            # Fit the scale on raw policy and demonstration frames together.
+            self.amp_discriminator.update_normalization(torch.cat((policy_obs, demo_obs), dim=0))
             totals += torch.stack((loss.detach(), penalty.detach(), policy_score.detach().mean(), demo_score.detach().mean()))
             updates += 1
         names = ("amp/disc_loss", "amp/disc_grad_penalty", "amp/disc_score", "amp/disc_demo_score")
-        return dict(zip(names, (totals / max(updates, 1)).tolist()))
+        metrics = dict(zip(names, (totals / max(updates, 1)).tolist()))
+        standing = (self._stand_sum / max(self._stand_n, 1)).item() if self._stand_n else 0.0
+        self._stand_sum.zero_()
+        self._stand_n = 0
+        metrics["amp/standing_fraction"] = standing
+        return metrics
 
     def train_mode(self) -> None:
         super().train_mode()
