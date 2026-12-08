@@ -54,6 +54,55 @@ class AdaptiveEntropyCoefSchedule:
         self.value = float(state["value"])
 
 
+class DecayEntropyCoefSchedule:
+    """Warmup + cosine/linear decay schedule for ``entropy_coef`` over PPO iterations.
+
+    Holds ``init`` for ``warmup_iters`` updates, decays to ``final`` over
+    ``decay_iters`` updates, and stays at ``final`` thereafter.
+    """
+
+    def __init__(
+        self,
+        init: float,
+        final: float,
+        warmup_iters: int = 500,
+        decay_iters: int = 2500,
+        mode: str = "cosine",
+    ) -> None:
+        if init < 0 or final < 0:
+            raise ValueError("Expected non-negative init and final entropy_coef.")
+        if warmup_iters < 0 or decay_iters <= 0:
+            raise ValueError("Expected warmup_iters >= 0 and decay_iters > 0.")
+        if mode not in ("cosine", "linear"):
+            raise ValueError(f"Unsupported decay mode: {mode!r}. Expected 'cosine' or 'linear'.")
+        self.init = float(init)
+        self.final = float(final)
+        self.warmup_iters = int(warmup_iters)
+        self.decay_iters = int(decay_iters)
+        self.mode = mode
+        self.step = 0
+
+    def update(self, _signal: float = 0.0) -> float:
+        self.step += 1
+        return self.entropy_coef()
+
+    def entropy_coef(self) -> float:
+        if self.step <= self.warmup_iters:
+            return self.init
+        progress = min(max((self.step - self.warmup_iters) / self.decay_iters, 0.0), 1.0)
+        if self.mode == "cosine":
+            factor = 0.5 * (1.0 + math.cos(math.pi * progress))
+        else:
+            factor = 1.0 - progress
+        return self.final + (self.init - self.final) * factor
+
+    def state_dict(self) -> dict[str, int]:
+        return {"step": self.step}
+
+    def load_state_dict(self, state: dict) -> None:
+        self.step = int(state["step"])
+
+
 class PPOAMP(PPO):
     """PPO with an independently optimized motion discriminator."""
 
@@ -107,8 +156,15 @@ class PPOAMP(PPO):
         self.entropy_coef_schedule = None
         if schedule_cfg:
             cfg = dict(schedule_cfg)
-            cfg.pop("schedule_type", None)
-            self.entropy_coef_schedule = AdaptiveEntropyCoefSchedule(**cfg)
+            schedule_type = cfg.pop("schedule_type", "adaptive")
+            if schedule_type in ("cosine", "linear", "decay"):
+                if schedule_type in ("cosine", "linear"):
+                    cfg.setdefault("mode", schedule_type)
+                self.entropy_coef_schedule = DecayEntropyCoefSchedule(**cfg)
+            elif schedule_type == "adaptive":
+                self.entropy_coef_schedule = AdaptiveEntropyCoefSchedule(**cfg)
+            else:
+                raise ValueError(f"Unsupported entropy_coef_schedule type: {schedule_type!r}")
             self.entropy_coef = self.entropy_coef_schedule.entropy_coef()
         penalty_cfg = amp_cfg.get("grad_penalty_schedule")
         self.grad_penalty_schedule = None
@@ -146,7 +202,11 @@ class PPOAMP(PPO):
         done = dones.to(device=self.device).bool().reshape(-1)
         if "final_obs" in extras:
             # Terminal demos were captured before the command advanced.
-            disc_skip = torch.where(done, style_skip, disc_skip)
+            # For surviving envs, skip if either the finished step or the next demo is standing
+            # so a standing <-> moving resample step never leaks standing frames into the discriminator.
+            disc_skip = torch.where(done, style_skip, style_skip | disc_skip)
+        else:
+            disc_skip = style_skip | disc_skip
         self.style_rewards = self.style_rewards.masked_fill(style_skip, 0.0)
         self.rewards_lerp = self.amp_discriminator.lerp_reward(rewards, self.style_rewards)
         self.disc_obs_buffer.append(disc_obs)
@@ -173,14 +233,17 @@ class PPOAMP(PPO):
         metrics = super().update()
         self._clamp_action_std()
         metrics.update(self._update_discriminator())
-        if self.entropy_coef_schedule is not None or self.grad_penalty_schedule is not None:
-            signal = self._synced_disc_score(metrics["amp/disc_score"])
-            if self.entropy_coef_schedule is not None:
-                self.entropy_coef_schedule.update(signal)
-                self.entropy_coef = self.entropy_coef_schedule.entropy_coef()
-            if self.grad_penalty_schedule is not None:
-                self.grad_penalty_schedule.update(signal)
-                self.grad_penalty_scale = self.grad_penalty_schedule.value
+        needs_signal = isinstance(self.entropy_coef_schedule, AdaptiveEntropyCoefSchedule) or (
+            self.grad_penalty_schedule is not None
+        )
+        signal = self._synced_disc_score(metrics["amp/disc_score"]) if needs_signal else 0.0
+        if self.entropy_coef_schedule is not None:
+            self.entropy_coef_schedule.update(signal)
+            self.entropy_coef = self.entropy_coef_schedule.entropy_coef()
+            metrics["amp/entropy_coef"] = float(self.entropy_coef)
+        if self.grad_penalty_schedule is not None:
+            self.grad_penalty_schedule.update(signal)
+            self.grad_penalty_scale = self.grad_penalty_schedule.value
         if self._last_obs is not None and isinstance(self._raw_actor.mlp, MoeLayer):
             with torch.no_grad():
                 stats = self._raw_actor.mlp.gate_stats(self._raw_actor.get_latent(self._last_obs))
@@ -272,8 +335,11 @@ class PPOAMP(PPO):
             self.amp_discriminator.load_state_dict(loaded_dict["amp_discriminator_state_dict"], strict=strict)
             if load_cfg is None or load_cfg.get("optimizer", False):
                 self.disc_optimizer.load_state_dict(loaded_dict["amp_discriminator_optimizer_state_dict"])
-        if self.entropy_coef_schedule is not None and "entropy_coef_schedule" in loaded_dict:
-            self.entropy_coef_schedule.load_state_dict(loaded_dict["entropy_coef_schedule"])
+        if self.entropy_coef_schedule is not None:
+            if "entropy_coef_schedule" in loaded_dict:
+                self.entropy_coef_schedule.load_state_dict(loaded_dict["entropy_coef_schedule"])
+            elif isinstance(self.entropy_coef_schedule, DecayEntropyCoefSchedule) and "iter" in loaded_dict:
+                self.entropy_coef_schedule.step = int(loaded_dict["iter"])
             self.entropy_coef = self.entropy_coef_schedule.entropy_coef()
         if self.grad_penalty_schedule is not None and "grad_penalty_schedule" in loaded_dict:
             self.grad_penalty_schedule.load_state_dict(loaded_dict["grad_penalty_schedule"])
