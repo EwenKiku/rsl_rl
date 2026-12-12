@@ -17,7 +17,7 @@ from rsl_rl.models import MLPModel
 from rsl_rl.modules.amp import AMPDiscriminator, LossType, resolve_amp_config
 from rsl_rl.modules.moe import MoeLayer
 from rsl_rl.storage import CircularBuffer, RolloutStorage
-from rsl_rl.utils import resolve_optimizer
+from rsl_rl.utils import resolve_callable, resolve_optimizer
 
 
 class AdaptiveEntropyCoefSchedule:
@@ -128,6 +128,7 @@ class PPOAMP(PPO):
             disc_obs_dim=amp_cfg["disc_obs_dim"],
             disc_obs_steps=amp_cfg["disc_obs_steps"],
             obs_groups=amp_cfg["obs_groups"],
+            disc_obs_stride=amp_cfg.get("disc_obs_stride", 1),
             loss_type=self.loss_type,
             device=self.device,
             **amp_cfg.get("amp_discriminator", {}),
@@ -146,8 +147,12 @@ class PPOAMP(PPO):
             lr=amp_cfg["disc_learning_rate"],
         )
         self.disc_max_grad_norm = amp_cfg.get("disc_max_grad_norm", 1.0)
+        self.demo_sampler = amp_cfg.get("demo_sampler")
+        disc_sym = amp_cfg.get("disc_symmetry_func")
+        self.disc_symmetry_func = resolve_callable(disc_sym) if disc_sym is not None else None
+        self._disc_symmetry_env = None
         self.disc_obs_buffer = CircularBuffer(amp_cfg["disc_obs_buffer_size"], storage.num_envs, self.device)
-        self.disc_demo_obs_buffer = CircularBuffer(amp_cfg["disc_obs_buffer_size"], storage.num_envs, self.device)
+        self.disc_cmd_buffer = CircularBuffer(amp_cfg["disc_obs_buffer_size"], storage.num_envs, self.device)
         self.disc_skip_buffer = CircularBuffer(amp_cfg["disc_obs_buffer_size"], storage.num_envs, self.device)
         self._stand_sum = torch.zeros((), device=self.device)
         self._stand_n = 0
@@ -180,37 +185,34 @@ class PPOAMP(PPO):
     def construct_algorithm(obs, env, cfg: dict, device: str) -> PPOAMP:
         cfg["algorithm"] = resolve_amp_config(cfg["algorithm"], obs, cfg["obs_groups"], env)
         cfg["algorithm"]["amp_cfg"]["obs_groups"] = copy.deepcopy(cfg["obs_groups"])
-        return PPO.construct_algorithm(obs, env, cfg, device)
+        alg = PPO.construct_algorithm(obs, env, cfg, device)
+        command_name = alg.amp_cfg.get("command_name", "twist")
+        alg.demo_sampler = env.unwrapped.command_manager.get_term(command_name).sample_amp_demo
+        alg._disc_symmetry_env = env
+        return alg
 
     def process_env_step(self, obs, rewards, dones, extras) -> None:
         disc_obs = self.amp_discriminator.get_disc_obs(obs)
-        disc_demo_obs = self.amp_discriminator.get_disc_demo_obs(obs)
         if "final_obs" in extras:
             final_obs = extras["final_obs"]
             mask = dones.to(disc_obs.device).bool().reshape(-1, 1, 1)
             final_disc_obs = self.amp_discriminator.get_disc_obs(final_obs).to(disc_obs.device)
-            final_demo_obs = self.amp_discriminator.get_disc_demo_obs(final_obs).to(disc_demo_obs.device)
             disc_obs = torch.where(mask, final_disc_obs, disc_obs)
-            disc_demo_obs = torch.where(mask, final_demo_obs, disc_demo_obs)
         self.style_rewards, self.disc_score = self.amp_discriminator.predict_style_reward(
             disc_obs, dt=self.amp_cfg["step_dt"]
         )
         # Standing is a task-pose target. It is not a style sample or a style reward.
         n = disc_obs.shape[0]
         style_skip = self._standing_flag(extras.get("amp_skip_style"), n)
-        disc_skip = self._standing_flag(extras.get("amp_skip_disc"), n)
-        done = dones.to(device=self.device).bool().reshape(-1)
-        if "final_obs" in extras:
-            # Terminal demos were captured before the command advanced.
-            # For surviving envs, skip if either the finished step or the next demo is standing
-            # so a standing <-> moving resample step never leaks standing frames into the discriminator.
-            disc_skip = torch.where(done, style_skip, style_skip | disc_skip)
-        else:
-            disc_skip = style_skip | disc_skip
+        disc_skip = style_skip | self._standing_flag(extras.get("amp_skip_disc"), n)
+        amp_cmd = extras.get("amp_cmd")
+        if amp_cmd is None:
+            raise KeyError("PPOAMP requires extras['amp_cmd'] aligned with disc_obs.")
+        amp_cmd = amp_cmd.to(device=self.device, dtype=disc_obs.dtype)
         self.style_rewards = self.style_rewards.masked_fill(style_skip, 0.0)
         self.rewards_lerp = self.amp_discriminator.lerp_reward(rewards, self.style_rewards)
         self.disc_obs_buffer.append(disc_obs)
-        self.disc_demo_obs_buffer.append(disc_demo_obs)
+        self.disc_cmd_buffer.append(amp_cmd)
         self.disc_skip_buffer.append(disc_skip)
         self._stand_sum += disc_skip.sum()
         self._stand_n += int(disc_skip.numel())
@@ -257,20 +259,28 @@ class PPOAMP(PPO):
 
     def _update_discriminator(self) -> dict[str, float]:
         batches = self.disc_obs_buffer.aligned_mini_batches(
-            (self.disc_demo_obs_buffer, self.disc_skip_buffer),
+            (self.disc_cmd_buffer, self.disc_skip_buffer),
             self.storage.num_transitions_per_env,
             self.num_mini_batches,
             self.num_learning_epochs,
         )
         totals = torch.zeros(4, device=self.device)
         updates = 0
-        for policy_obs, demo_obs, skip in batches:
+        for policy_obs, pol_cmd, skip in batches:
             keep = ~skip.reshape(-1).bool()
             if int(keep.sum()) == 0:
                 continue
             policy_obs = policy_obs[keep]
-            demo_obs = demo_obs[keep]
+            pol_cmd = pol_cmd[keep]
             with torch.no_grad():
+                demo_obs = self.demo_sampler(pol_cmd)
+                if self.disc_symmetry_func is not None:
+                    policy_obs = torch.cat(
+                        (policy_obs, self.disc_symmetry_func(self._disc_symmetry_env, policy_obs)), dim=0
+                    )
+                    demo_obs = torch.cat(
+                        (demo_obs, self.disc_symmetry_func(self._disc_symmetry_env, demo_obs)), dim=0
+                    )
                 policy_obs_norm = self.amp_discriminator.normalize_disc_obs(policy_obs)
                 demo_obs_norm = self.amp_discriminator.normalize_disc_obs(demo_obs)
             batch_size = policy_obs.shape[0]

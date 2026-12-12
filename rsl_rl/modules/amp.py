@@ -25,6 +25,7 @@ class AMPDiscriminator(nn.Module):
         disc_obs_dim: int,
         disc_obs_steps: int,
         obs_groups: dict,
+        disc_obs_stride: int = 1,
         loss_type: LossType = LossType.LSGAN,
         hidden_dims: Sequence[int] = (256, 256, 256),
         activation: str = "relu",
@@ -34,9 +35,12 @@ class AMPDiscriminator(nn.Module):
     ) -> None:
         super().__init__()
 
+        if disc_obs_stride < 1:
+            raise ValueError(f"disc_obs_stride must be >= 1, got {disc_obs_stride}.")
         self.input_dim = disc_obs_dim * disc_obs_steps
         self.disc_obs_dim = disc_obs_dim
         self.disc_obs_steps = disc_obs_steps
+        self.disc_obs_stride = int(disc_obs_stride)
         self.obs_groups = obs_groups
         activation = resolve_nn_activation(activation)
         assert style_reward_scale >= 0, "AMP reward scale must be non-negative."
@@ -90,6 +94,10 @@ class AMPDiscriminator(nn.Module):
             if obs_tensor.ndim != 3:
                 raise ValueError("AMP discriminator observations must have shape (num_envs, num_steps, dim).")
             num_envs, history_length, obs_dim = obs_tensor.shape
+            if self.disc_obs_stride > 1:
+                start = (history_length - 1) % self.disc_obs_stride
+                obs_tensor = obs_tensor[:, start :: self.disc_obs_stride, :]
+                history_length = obs_tensor.shape[1]
             if history_length != self.disc_obs_steps:
                 raise ValueError("Discriminator observation history length mismatch.")
 
@@ -98,26 +106,6 @@ class AMPDiscriminator(nn.Module):
         if flatten_history_dim:
             disc_obs = disc_obs.view(num_envs, -1)  # [num_envs, disc_obs_steps * disc_obs_dim]
         return disc_obs
-
-    def get_disc_demo_obs(self, obs: TensorDict, flatten_history_dim: bool = False) -> torch.Tensor:
-        disc_demo_obs_list = []
-        for obs_group in self.obs_groups["discriminator_demonstration"]:
-            if obs_group not in obs:
-                 raise ValueError(f"Observation group '{obs_group}' not found in environment observations.")
-
-            # fetch the observation tensor
-            obs_tensor = obs[obs_group] # [num_envs, history_length, obs_dim]
-            if obs_tensor.ndim != 3:
-                raise ValueError("AMP discriminator observations must have shape (num_envs, num_steps, dim).")
-            num_envs, history_length, obs_dim = obs_tensor.shape
-            if history_length != self.disc_obs_steps:
-                raise ValueError("Discriminator observation history length mismatch.")
-
-            disc_demo_obs_list.append(obs_tensor)
-        disc_demo_obs = torch.cat(disc_demo_obs_list, dim=-1)  #[num_envs, disc_obs_steps, disc_obs_dim]
-        if flatten_history_dim:
-            disc_demo_obs = disc_demo_obs.reshape(num_envs, -1)  # [num_envs, disc_obs_steps * disc_obs_dim]
-        return disc_demo_obs
 
     def normalize_disc_obs(self, disc_obs: torch.Tensor) -> torch.Tensor:
         if disc_obs.ndim != 3:
@@ -224,8 +212,8 @@ def resolve_amp_config(alg_cfg: dict, obs: TensorDict, obs_groups: dict, env: Ve
         disc_obs_dim = 0
         disc_obs_steps = -1
 
-        if "discriminator" not in obs_groups or "discriminator_demonstration" not in obs_groups:
-            raise ValueError("AMP configuration requires 'discriminator' and 'discriminator_demonstration' observation groups to be defined.")
+        if "discriminator" not in obs_groups:
+            raise ValueError("AMP configuration requires 'discriminator' observation group to be defined.")
 
         for obs_group in obs_groups["discriminator"]:
             if obs_group not in obs:
@@ -245,29 +233,26 @@ def resolve_amp_config(alg_cfg: dict, obs: TensorDict, obs_groups: dict, env: Ve
             # accumulate observation dimension
             disc_obs_dim += obs_tensor.shape[-1]
 
-        disc_demo_obs_dim = 0
-        for obs_group in obs_groups["discriminator_demonstration"]:
-            if obs_group not in obs:
-                 raise ValueError(f"Observation group '{obs_group}' not found in environment observations.")
-
-            # fetch an example observation tensor
-            obs_tensor = obs[obs_group] # [num_envs, history_length, obs_dim]
-            if obs_tensor.ndim != 3:
-                raise ValueError("AMP demonstration observations must have shape (num_envs, num_steps, dim).")
-
-            # check history length consistency
-            if disc_obs_steps != obs_tensor.shape[1]:
-                raise ValueError("All AMP discriminator observation groups must have the same history length.")
-
-            # accumulate observation dimension
-            disc_demo_obs_dim += obs_tensor.shape[-1]
-
-        if disc_demo_obs_dim != disc_obs_dim:
-            raise ValueError("Demonstration and agent discriminator dimensions must match.")
+        command_name = alg_cfg["amp_cfg"].get("command_name", "twist")
+        cmd_term = env.unwrapped.command_manager.get_term(command_name)
+        if not hasattr(cmd_term, "sample_amp_demo"):
+            raise ValueError(
+                f"Command term '{command_name}' must implement 'sample_amp_demo(commands)' for AMP training."
+            )
+        disc_obs_stride = int(getattr(cmd_term, "disc_obs_stride", alg_cfg["amp_cfg"].get("disc_obs_stride", 1)))
+        if disc_obs_stride < 1:
+            raise ValueError(f"disc_obs_stride must be >= 1, got {disc_obs_stride}.")
+        disc_obs_steps = (disc_obs_steps - 1) // disc_obs_stride + 1
+        if hasattr(cmd_term, "num_steps") and cmd_term.num_steps != disc_obs_steps:
+            raise ValueError("Demonstration and agent discriminator history lengths must match.")
+        if hasattr(cmd_term, "motion") and hasattr(cmd_term.motion, "disc_obs_dim"):
+            if cmd_term.motion.disc_obs_dim != disc_obs_dim:
+                raise ValueError("Demonstration and agent discriminator dimensions must match.")
 
         # this is used by the AMP discriminator to handle the input dimension
         alg_cfg["amp_cfg"]["disc_obs_steps"] = disc_obs_steps
         alg_cfg["amp_cfg"]["disc_obs_dim"] = disc_obs_dim
+        alg_cfg["amp_cfg"]["disc_obs_stride"] = disc_obs_stride
         # step_dt would be used in computing the AMP reward
         alg_cfg["amp_cfg"]["step_dt"] = env.unwrapped.step_dt
 
